@@ -7,7 +7,7 @@ const mongoose = require('mongoose');
 const getWishlist = async (req, res) => {
     try {
         let wishlist = await Wishlist.findOne({ user: req.user._id })
-            .populate('products');
+            .populate({path:'products',match:{isActive:true}});
 
         if (!wishlist) {
             wishlist = { products: [] };
@@ -51,7 +51,7 @@ const toggleWishlist = async (req, res) => {
 
         // Save atomically and repopulate the updated array
         await wishlist.save();
-        await wishlist.populate('products');
+        await wishlist.populate({path:'products',match:{isActive:true}});
 
         res.status(200).json(wishlist);
     } catch (error) {

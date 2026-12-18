@@ -1,4 +1,3 @@
-
 const asyncHandler = require('express-async-handler');
 const Return = require('../models/Return');
 const Order = require('../models/Order');
@@ -8,8 +7,21 @@ const Product = require('../models/Product');
 // @route   POST /api/returns
 // @access  Private
 const createReturnRequest = asyncHandler(async (req, res) => {
-    const { orderId, returnItems, returnType, reason, description, images } = req.body;
+    const { orderId, returnItems, returnType, reason, description } = req.body;
 
+    if (
+        !Array.isArray(returnItems) ||
+        !returnItems.length ||
+        new Set(returnItems.map((i) => i?.product)).size !== returnItems.length ||
+        !returnItems.every(
+            (i) => typeof i?.product === 'string' && Number.isSafeInteger(i.quantity) && i.quantity > 0,
+        ) ||
+        !['Return', 'Exchange'].includes(returnType) ||
+        typeof reason !== 'string' ||
+        !reason.trim() ||
+        reason.length > 500
+    )
+        return res.status(400).json({ message: 'Invalid return request' });
     // Validate order exists
     const order = await Order.findById(orderId).populate('user', 'name email');
 
@@ -25,7 +37,7 @@ const createReturnRequest = asyncHandler(async (req, res) => {
     }
 
     // Check if order is delivered
-    if (!order.isDelivered) {
+    if (!order.isDelivered || !order.deliveredAt) {
         res.status(400);
         throw new Error('Cannot return order that is not yet delivered');
     }
@@ -43,7 +55,7 @@ const createReturnRequest = asyncHandler(async (req, res) => {
     // Check if already returned
     const existingReturn = await Return.findOne({
         order: orderId,
-        returnStatus: { $in: ['Requested', 'Approved', 'PickupScheduled', 'Picked'] }
+        returnStatus: { $in: ['Requested', 'Approved', 'PickupScheduled', 'Picked', 'Completed'] },
     });
 
     if (existingReturn) {
@@ -53,13 +65,14 @@ const createReturnRequest = asyncHandler(async (req, res) => {
 
     // Validate return items exist in order
     for (const item of returnItems) {
-        const orderItem = order.orderItems.find(
-            oi => oi.product.toString() === item.product.toString()
-        );
+        const orderItem = order.orderItems.find((oi) => oi.product.toString() === item.product.toString());
         if (!orderItem) {
             res.status(400);
             throw new Error(`Product ${item.product} not found in order`);
         }
+        item.name = orderItem.name;
+        item.price = orderItem.price;
+        item.reason = reason;
         if (item.quantity > orderItem.qty) {
             res.status(400);
             throw new Error(`Return quantity exceeds ordered quantity for product`);
@@ -70,9 +83,7 @@ const createReturnRequest = asyncHandler(async (req, res) => {
     let refundAmount = 0;
     if (returnType === 'Return') {
         for (const item of returnItems) {
-            const orderItem = order.orderItems.find(
-                oi => oi.product.toString() === item.product.toString()
-            );
+            const orderItem = order.orderItems.find((oi) => oi.product.toString() === item.product.toString());
             refundAmount += orderItem.price * item.quantity;
         }
     }
@@ -85,17 +96,18 @@ const createReturnRequest = asyncHandler(async (req, res) => {
         returnType,
         reason,
         description: description || '',
-        images: images || [],
-        pickupAddress: order.shippingAddress,
+        images: [],
+        pickupAddress: { ...order.shippingAddress.toObject(), phoneNumber: order.shippingAddress.phone },
         refundAmount,
-        refundStatus: returnType === 'Return' ? 'Pending' : 'NA'
+        refundStatus: 'Pending',
     });
 
+    returnRequest.refundAmount = Math.min(returnRequest.refundAmount, order.totalPrice);
     const createdReturn = await returnRequest.save();
 
     res.status(201).json({
         message: 'Return request created successfully',
-        return: createdReturn
+        return: createdReturn,
     });
 });
 
@@ -104,6 +116,7 @@ const createReturnRequest = asyncHandler(async (req, res) => {
 // @access  Private
 const getMyReturns = asyncHandler(async (req, res) => {
     const returns = await Return.find({ user: req.user._id })
+        .select('-adminNotes')
         .populate('order', 'orderItems totalPrice')
         .populate('returnItems.product', 'name image')
         .sort({ createdAt: -1 });
@@ -116,7 +129,8 @@ const getMyReturns = asyncHandler(async (req, res) => {
 // @access  Private
 const getReturnById = asyncHandler(async (req, res) => {
     const returnRequest = await Return.findById(req.params.id)
-        .populate('order')
+        .select(req.user.isAdmin ? '' : '-adminNotes')
+        .populate('order', 'orderItems totalPrice orderStatus')
         .populate('user', 'name email')
         .populate('returnItems.product', 'name image');
 
@@ -156,11 +170,13 @@ const cancelReturnRequest = asyncHandler(async (req, res) => {
         throw new Error('Cannot cancel return that has been picked up');
     }
 
-    returnRequest.returnStatus = 'Rejected';
-    returnRequest.rejectionReason = 'Cancelled by customer';
-
-    const updatedReturn = await returnRequest.save();
-    res.json(updatedReturn);
+    const updatedReturn = await Return.findOneAndUpdate(
+        { _id: returnRequest._id, returnStatus: { $in: ['Requested', 'Approved', 'PickupScheduled'] } },
+        { $set: { returnStatus: 'Rejected', rejectionReason: 'Cancelled by customer' } },
+        { new: true },
+    );
+    if (!updatedReturn) return res.status(409).json({ message: 'Return cannot be cancelled' });
+    res.json({ ...updatedReturn.toObject(), adminNotes: undefined });
 });
 
 // ========== ADMIN ROUTES ==========
@@ -191,7 +207,7 @@ const getAllReturns = asyncHandler(async (req, res) => {
         returns,
         page: pageNum,
         pages: Math.ceil(total / limitNum),
-        total
+        total,
     });
 });
 
@@ -208,78 +224,43 @@ const updateReturnStatus = asyncHandler(async (req, res) => {
         throw new Error('Return request not found');
     }
 
-    returnRequest.returnStatus = status;
-
-    if (adminNotes) returnRequest.adminNotes = adminNotes;
-    if (trackingNumber) returnRequest.trackingNumber = trackingNumber;
-    if (rejectionReason) returnRequest.rejectionReason = rejectionReason;
-
-    // If approved, can set pickup date
-    if (status === 'Approved' && req.body.pickupDate) {
-        returnRequest.pickupDate = new Date(req.body.pickupDate);
-        returnRequest.returnStatus = 'PickupScheduled';
+    const moves = {
+        Requested: ['Approved', 'Rejected'],
+        Approved: ['PickupScheduled', 'Rejected'],
+        PickupScheduled: ['Picked', 'Rejected'],
+        Picked: ['Completed'],
+    };
+    if (!moves[returnRequest.returnStatus]?.includes(status))
+        return res.status(409).json({ message: 'Invalid return transition' });
+    const changes = { returnStatus: status };
+    if (adminNotes) changes.adminNotes = adminNotes;
+    if (trackingNumber) changes.trackingNumber = trackingNumber;
+    if (status === 'Rejected') {
+        if (!rejectionReason?.trim()) return res.status(400).json({ message: 'Rejection reason required' });
+        changes.rejectionReason = rejectionReason;
     }
-
-    // If completed, restore stock and process refund
-    if (status === 'Completed') {
-        // Restore stock
-        for (const item of returnRequest.returnItems) {
-            const product = await Product.findById(item.product);
-            if (product) {
-                product.stock += item.quantity;
-                product.inStock = product.stock > 0;
-                await product.save();
-                console.log(`✅ Stock restored for ${product.name}: +${item.quantity}`);
-            }
-        }
-
-        // Mark refund as processing (actual refund would be done via payment gateway)
-        if (returnRequest.returnType === 'Return') {
-            returnRequest.refundStatus = 'Processing';
-            // In real implementation, trigger refund via Razorpay API
-        }
+    if (status === 'PickupScheduled') {
+        if (!req.body.pickupDate || !Number.isFinite(Date.parse(req.body.pickupDate)))
+            return res.status(400).json({ message: 'Pickup date required' });
+        changes.pickupDate = req.body.pickupDate;
     }
-
-    const updatedReturn = await returnRequest.save();
-
+    // Returned medicines require inspection. Completion never releases stock or settles funds.
+    const updatedReturn = await Return.findOneAndUpdate(
+        { _id: returnRequest._id, returnStatus: returnRequest.returnStatus },
+        { $set: changes },
+        { new: true, runValidators: true },
+    );
+    if (!updatedReturn) return res.status(409).json({ message: 'Return changed. Refresh before updating.' });
     res.json({
         message: 'Return status updated successfully',
-        return: updatedReturn
+        return: updatedReturn,
     });
 });
 
 // @desc    Process refund (Admin)
 // @route   PUT /api/admin/returns/:id/refund
 // @access  Private/Admin
-const processRefund = asyncHandler(async (req, res) => {
-    const returnRequest = await Return.findById(req.params.id);
-
-    if (!returnRequest) {
-        res.status(404);
-        throw new Error('Return request not found');
-    }
-
-    if (returnRequest.returnType !== 'Return') {
-        res.status(400);
-        throw new Error('Refund only applicable for returns, not exchanges');
-    }
-
-    if (returnRequest.returnStatus !== 'Completed') {
-        res.status(400);
-        throw new Error('Return must be completed before processing refund');
-    }
-
-    // Mark refund as completed
-    returnRequest.refundStatus = 'Completed';
-    returnRequest.refundedAt = Date.now();
-
-    const updatedReturn = await returnRequest.save();
-
-    res.json({
-        message: 'Refund processed successfully',
-        return: updatedReturn
-    });
-});
+const processRefund = (_req, res) => res.status(503).json({ message: 'Refund verification unavailable' });
 
 module.exports = {
     createReturnRequest,
@@ -288,5 +269,5 @@ module.exports = {
     cancelReturnRequest,
     getAllReturns,
     updateReturnStatus,
-    processRefund
+    processRefund,
 };

@@ -1,7 +1,7 @@
 
 const express = require('express');
 const dotenv = require('dotenv');
-const cors = require('cors');
+
 const cookieParser = require('cookie-parser');
 const connectDB = require('./config/db');
 const { apiLimiter } = require('./middleware/rateLimitMiddleware');
@@ -14,33 +14,19 @@ connectDB();
 const app = express();
 
 // CORS configuration
-const allowedOrigins = [
-    'http://localhost:3001',
-    'http://localhost:5173',
-    'http://localhost:5174',
-    'https://laptopwale.com',
-    'https://www.laptopwale.com'
-];
-app.use(cors({
-    origin: function (origin, callback) {
-        // allow requests with no origin (like mobile apps or curl requests)
-        if (!origin) return callback(null, true);
-        if (allowedOrigins.indexOf(origin) === -1) {
-            var msg = 'The CORS policy for this site does not ' +
-                'allow access from the specified Origin.';
-            return callback(new Error(msg), false);
-        }
-        return callback(null, true);
-    },
-    credentials: true
-}));
-
+if(!process.env.JWT_SECRET)throw new Error('JWT_SECRET required');
+require('./middleware/origins')(app);
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
+app.use((req,res,next)=>{
+    res.set('X-Content-Type-Options','nosniff')
+    if(req.path.startsWith('/api/'))res.set('Cache-Control','no-store')
+    next()
+})
 app.use(express.static('public'));
 app.use(express.static('uploads'));
-app.use(morgon('dev'))
+app.use(morgon(':method :status :response-time ms'))
 
 // Apply rate limiting to all API routes
 app.use('/api/', apiLimiter);
@@ -56,7 +42,7 @@ const productRoutes = require('./routes/productRoutes');
 const categoryRoutes = require('./routes/categoryRoutes');
 const userRoutes = require('./routes/userRoutes');
 const orderRoutes = require('./routes/orderRoutes');
-const paymentRoutes = require('./routes/paymentRoutes');
+
 const cartRoutes = require('./routes/cartRoutes');
 const wishlistRoutes = require('./routes/wishlistRoutes');
 const bannerRoutes = require('./routes/bannerRoutes');
@@ -77,7 +63,7 @@ app.use('/api/products', productRoutes);
 app.use('/api/categories', categoryRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/orders', orderRoutes);
-app.use('/api/payment', paymentRoutes);
+app.use('/api/payment', (_req,res)=>res.status(503).json({message:'Online payment unavailable'}));
 app.use('/api/cart', cartRoutes);
 app.use('/api/wishlist', wishlistRoutes);
 app.use('/api/banners', bannerRoutes);

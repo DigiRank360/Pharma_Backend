@@ -1,4 +1,3 @@
-
 const asyncHandler = require('express-async-handler');
 const Order = require('../models/Order');
 const Product = require('../models/Product');
@@ -8,66 +7,97 @@ const Product = require('../models/Product');
 // @access  Private
 const addOrderItems = async (req, res) => {
     try {
-        const {
-            orderItems,
-            shippingAddress,
-            paymentMethod,
-            itemsPrice,
-            taxPrice,
-            shippingPrice,
-            totalPrice,
-        } = req.body;
-
-        if (orderItems && orderItems.length === 0) {
-            return res.status(400).json({ message: 'No order items' });
+        const { orderItems: lines, shippingAddress, paymentMethod = 'COD', coupon, totalPrice } = req.body;
+        const invalid = (message) => {
+            throw Object.assign(new Error(message), { status: 400 });
+        };
+        if (
+            req.body.cartId !== undefined &&
+            (typeof req.body.cartId !== 'string' || !/^[a-f0-9]{24}$/.test(req.body.cartId))
+        )
+            invalid('Invalid cart');
+        if (paymentMethod !== 'COD' || !Array.isArray(lines) || !lines.length || lines.length > 100)
+            invalid('Select COD and valid items');
+        if (
+            !['name', 'phone', 'city', 'state', 'address', 'postalCode', 'country'].every(
+                (k) =>
+                    typeof shippingAddress?.[k] === 'string' &&
+                    shippingAddress[k].trim() &&
+                    shippingAddress[k].length <= 150,
+            )
+        )
+            invalid('Invalid address');
+        if (shippingAddress.country.trim().toLowerCase() !== 'india')
+            invalid('International delivery unavailable');
+        const quantities = new Map();
+        for (const line of lines) {
+            if (
+                !Number.isSafeInteger(line?.qty) ||
+                line.qty < 1 ||
+                typeof line.product !== 'string' ||
+                !/^[a-f0-9]{24}$/.test(line.product) ||
+                quantities.has(line.product)
+            )
+                invalid('Invalid order item');
+            quantities.set(line.product, line.qty);
         }
-
-        console.log("=== INCOMING ORDER PAYLOAD ===");
-        console.log(JSON.stringify(req.body, null, 2));
-        console.log("===============================");
-
-        // Validate stock for all items
-        for (const item of orderItems) {
-            const product = await Product.findById(item.product);
-
-            if (!product) {
-                return res.status(404).json({
-                    message: `Product not found: ${item.name}`
+        const createdOrder = await Order.db.transaction(async (session) => {
+            const orderItems = [];
+            for (const [product, qty] of quantities) {
+                const p = await Product.findOneAndUpdate(
+                    { _id: product, isActive: true, isCODAvailable: { $ne: false }, stock: { $gte: qty } },
+                    { $inc: { stock: -qty } },
+                    { new: true, session },
+                );
+                if (!p || !Number.isFinite(p.price) || p.price < 0) invalid('Product unavailable for COD');
+                if (!p.stock) await Product.updateOne({ _id: product }, { $set: { inStock: false } }, { session });
+                orderItems.push({
+                    product,
+                    qty,
+                    name: p.name,
+                    image: p.images[0] || 'unavailable',
+                    price: p.price,
                 });
             }
-
-            if (product.stock < item.qty) {
-                return res.status(400).json({
-                    message: `Insufficient stock for ${product.name}. Available: ${product.stock}`
-                });
+            const itemsPrice = orderItems.reduce((n, i) => n + i.price * i.qty, 0);
+            const taxPrice = Math.round(itemsPrice * 0.18);
+            let savings = 0;
+            if (coupon) {
+                const { offer, discount } = await require('./offerController').quoteOffer(
+                    coupon,
+                    itemsPrice,
+                    session,
+                );
+                savings = discount;
+                offer.usedCount++;
+                await offer.save({ session });
             }
-        }
-
-        // Create order with proper initial states
-        const order = new Order({
-            orderItems,
-            user: req.user._id,
-            shippingAddress,
-            paymentMethod: paymentMethod || 'COD',
-            itemsPrice,
-            taxPrice: taxPrice || 0,
-            shippingPrice: shippingPrice || 0,
-            totalPrice,
-
-            // Initial states based on payment method
-            paymentStatus: paymentMethod === 'COD' ? 'Pending' : 'Pending',
-            orderStatus: 'Pending', // Remains pending until payment confirmed or admin processes
+            const due = itemsPrice + taxPrice - savings;
+            if (totalPrice !== due) invalid('Total changed. Refresh cart and review.');
+            const order = await new Order({
+                user: req.user._id,
+                orderItems,
+                shippingAddress,
+                paymentMethod,
+                itemsPrice,
+                taxPrice,
+                shippingPrice: 0,
+                totalPrice: due,
+            }).save({ session });
+            if (req.body.cartId) {
+                const cart = await require('../models/Cart').findOneAndDelete(
+                    { _id: req.body.cartId, user: req.user._id },
+                    { session },
+                );
+                if (
+                    !cart ||
+                    cart.items.length !== lines.length ||
+                    cart.items.some((i) => quantities.get(String(i.product)) !== i.quantity)
+                )
+                    invalid('Cart changed. Refresh and review.');
+            }
+            return order;
         });
-
-        const createdOrder = await order.save();
-
-        // Decrease stock for all items
-        for (const item of orderItems) {
-            const product = await Product.findById(item.product);
-            product.stock -= item.qty;
-            product.inStock = product.stock > 0;
-            await product.save();
-        }
 
         // Send order confirmation email (non-blocking, should not fail order)
         try {
@@ -79,8 +109,9 @@ const addOrderItems = async (req, res) => {
 
         res.status(201).json(createdOrder);
     } catch (error) {
-        console.error('Order creation failed:', error.message);
-        res.status(500).json({ message: error.message });
+        res.status(error.status || 500).json({
+            message: error.status ? error.message : 'Order could not be placed',
+        });
     }
 };
 
@@ -95,6 +126,7 @@ const getMyOrders = asyncHandler(async (req, res) => {
     const skip = (pageNum - 1) * limitNum;
 
     const orders = await Order.find({ user: req.user._id })
+        .select('-paymentResult')
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limitNum);
@@ -105,19 +137,20 @@ const getMyOrders = asyncHandler(async (req, res) => {
         orders,
         page: pageNum,
         pages: Math.ceil(totalOrders / limitNum),
-        total: totalOrders
+        total: totalOrders,
     });
 });
-
 
 // @desc    Get order by ID
 // @route   GET /api/orders/:id
 // @access  Private
 const getOrderById = async (req, res) => {
     try {
-        const order = await Order.findById(req.params.id).populate('user', 'name email');
+        const order = await Order.findById(req.params.id).select('-paymentResult').populate('user', 'name email');
 
         if (order) {
+            if (!req.user.isAdmin && String(order.user?._id) !== String(req.user._id))
+                return res.status(403).json({ message: 'Not authorized' });
             res.json(order);
         } else {
             res.status(404).json({ message: 'Order not found' });
@@ -130,156 +163,49 @@ const getOrderById = async (req, res) => {
 // @desc    Update order to paid (After Razorpay verification)
 // @route   PUT /api/orders/:id/pay
 // @access  Private
-const updateOrderToPaid = async (req, res) => {
-    try {
-        const order = await Order.findById(req.params.id);
+const updateOrderToPaid = (_req, res) => res.status(403).json({ message: 'Verified settlement required' });
 
-        if (order) {
-            const { razorpayOrderId, razorpayPaymentId, razorpaySignature } = req.body;
-
-            order.paymentStatus = 'Paid';
-            order.paymentResult = {
-                razorpayOrderId,
-                razorpayPaymentId,
-                razorpaySignature,
-                paidAt: Date.now()
-            };
-
-            // Move to Processing after successful payment
-            if (order.orderStatus === 'Pending') {
-                order.orderStatus = 'Processing';
-            }
-
-            const updatedOrder = await order.save();
-            res.json(updatedOrder);
-        } else {
-            res.status(404).json({ message: 'Order not found' });
-        }
-    } catch (error) {
-        res.status(500).json({ message: error.message });
+// Atomic predicates prevent stale admin screens reversing a cancellation.
+async function moveOrder(req, res, target) {
+    const from = { Processing: 'Pending', Shipped: 'Processing', Delivered: 'Shipped' }[target];
+    if (target === 'Cancelled') return cancelOrder(req, res);
+    if (!from || typeof from !== 'string') return res.status(400).json({ message: 'Invalid transition' });
+    const set = { orderStatus: target };
+    if (target === 'Shipped') {
+        const { trackingNumber, courierName, courierPhone } = req.body || {};
+        if (typeof trackingNumber !== 'string' || !trackingNumber.trim() || trackingNumber.length > 100)
+            return res.status(400).json({ message: 'Enter a tracking number' });
+        set.trackingNumber = trackingNumber.trim();
+        set.courierDetails = { provider: 'Manual', courierName: courierName || 'Manual', courierPhone };
     }
-};
-
-// @desc    Process order (Admin starts processing)
-// @route   PUT /api/orders/:id/process
-// @access  Private/Admin
-const processOrder = async (req, res) => {
-    try {
-        const order = await Order.findById(req.params.id);
-
-        if (order) {
-            // COD orders can be processed directly, Razorpay must be paid
-            if (order.paymentMethod === 'Razorpay' && order.paymentStatus !== 'Paid') {
-                res.status(400).json({ message: 'Payment not completed yet' });
-                return;
-            }
-
-            order.orderStatus = 'Processing';
-            const updatedOrder = await order.save();
-            res.json(updatedOrder);
-        } else {
-            res.status(404).json({ message: 'Order not found' });
-        }
-    } catch (error) {
-        res.status(500).json({ message: error.message });
-    }
-};
-
-// @desc    Ship order (Admin marks as shipped)
-// @route   PUT /api/orders/:id/ship
-// @access  Private/Admin
-const shipOrder = async (req, res) => {
-    try {
-        const order = await Order.findById(req.params.id);
-
-        if (order) {
-            if (order.orderStatus !== 'Processing') {
-                res.status(400).json({ message: 'Order must be in Processing state' });
-                return;
-            }
-
-            order.orderStatus = 'Shipped';
-            order.trackingNumber = req.body.trackingNumber || '';
-
-            const updatedOrder = await order.save();
-            res.json(updatedOrder);
-        } else {
-            res.status(404).json({ message: 'Order not found' });
-        }
-    } catch (error) {
-        res.status(500).json({ message: error.message });
-    }
-};
-
-// @desc    Update order to delivered
-// @route   PUT /api/orders/:id/deliver
-// @access  Private/Admin
-const updateOrderToDelivered = async (req, res) => {
-    try {
-        const order = await Order.findById(req.params.id);
-
-        if (order) {
-            if (order.orderStatus !== 'Shipped') {
-                res.status(400).json({ message: 'Order must be shipped first' });
-                return;
-            }
-
-            order.isDelivered = true;
-            order.deliveredAt = Date.now();
-            order.orderStatus = 'Delivered';
-
-            // For COD, mark as paid on delivery
-            if (order.paymentMethod === 'COD') {
-                order.paymentStatus = 'Paid';
-                order.paymentResult = { paidAt: Date.now() };
-            }
-
-            const updatedOrder = await order.save();
-            res.json(updatedOrder);
-        } else {
-            res.status(404).json({ message: 'Order not found' });
-        }
-    } catch (error) {
-        res.status(500).json({ message: error.message });
-    }
-};
-
-// @desc    Update order status manually (Admin force override)
-// @route   PUT /api/orders/:id/status
-// @access  Private/Admin
-const updateOrderStatusAdmin = async (req, res) => {
-    try {
-        const order = await Order.findById(req.params.id);
-
-        if (order) {
-            const { status } = req.body;
-            const validStatuses = ['Pending', 'Processing', 'Shipped', 'Delivered', 'Cancelled'];
-
-            if (!validStatuses.includes(status)) {
-                return res.status(400).json({ message: 'Invalid order status provided' });
-            }
-
-            order.orderStatus = status;
-
-            // Handle special side-effects if status is directly forced to Delivered
-            if (status === 'Delivered' && !order.isDelivered) {
-                order.isDelivered = true;
-                order.deliveredAt = Date.now();
-                if (order.paymentMethod === 'COD' && order.paymentStatus !== 'Paid') {
-                    order.paymentStatus = 'Paid';
-                    order.paymentResult = { paidAt: Date.now() };
-                }
-            }
-
-            const updatedOrder = await order.save();
-            res.json(updatedOrder);
-        } else {
-            res.status(404).json({ message: 'Order not found' });
-        }
-    } catch (error) {
-        res.status(500).json({ message: error.message });
-    }
-};
+    if (target === 'Delivered') Object.assign(set, { isDelivered: true, deliveredAt: new Date() });
+    const filter = {
+        _id: req.params.id || req.params.orderId,
+        orderStatus: from,
+        $or: [{ paymentMethod: 'COD', paymentStatus: 'Pending' }, { paymentStatus: 'Paid' }],
+    };
+    if (target === 'Shipped') filter['shippingAddress.country'] = /^India$/i;
+    const order = await Order.findOneAndUpdate(
+        filter,
+        {
+            $set: set,
+            $push: {
+                trackingUpdates: {
+                    status: target,
+                    timestamp: new Date(),
+                    description: set.trackingNumber || target,
+                },
+            },
+        },
+        { new: true, runValidators: true },
+    ).select('-paymentResult');
+    if (!order) return res.status(409).json({ message: 'Check order state, payment and delivery region' });
+    return req.params.orderId ? res.json({ message: 'Manually shipped', order }) : res.json(order);
+}
+const processOrder = (req, res) => moveOrder(req, res, 'Processing');
+const shipOrder = (req, res) => moveOrder(req, res, 'Shipped');
+const updateOrderToDelivered = (req, res) => moveOrder(req, res, 'Delivered');
+const updateOrderStatusAdmin = (req, res) => moveOrder(req, res, req.body?.status);
 
 // @desc    Cancel Order
 // @route   PUT /api/orders/:id/cancel
@@ -295,34 +221,29 @@ const cancelOrder = async (req, res) => {
                 return;
             }
 
-            // Cannot cancel if already shipped or delivered
-            if (['Shipped', 'Delivered'].includes(order.orderStatus)) {
-                res.status(400).json({ message: 'Cannot cancel shipped/delivered order' });
-                return;
-            }
-
-            // ✨ RESTORE STOCK for all items in the order
-            for (const item of order.orderItems) {
-                const product = await Product.findById(item.product);
-                if (product) {
-                    product.stock += item.qty;  // Add back the quantity
-                    product.inStock = product.stock > 0;
-                    await product.save();
-                    console.log(`✅ Stock restored for ${product.name}: +${item.qty} (New stock: ${product.stock})`);
-                }
-            }
-
-            order.orderStatus = 'Cancelled';
-            order.isCancelled = true;
-            order.cancelledAt = Date.now();
-            order.cancellationReason = req.body.reason || 'Customer requested';
-
-            // If paid, mark for refund
-            if (order.paymentStatus === 'Paid') {
-                order.paymentStatus = 'Refunded';
-            }
-
-            const updatedOrder = await order.save();
+            const updatedOrder = await Order.db.transaction(async (session) => {
+                const result = await Order.findOneAndUpdate(
+                    { _id: order._id, orderStatus: { $in: ['Pending', 'Processing'] }, paymentStatus: 'Pending' },
+                    {
+                        $set: {
+                            orderStatus: 'Cancelled',
+                            isCancelled: true,
+                            cancelledAt: new Date(),
+                            cancellationReason: req.body?.reason || 'Customer requested',
+                        },
+                    },
+                    { new: true, session },
+                );
+                if (!result) return null;
+                for (const item of result.orderItems)
+                    await Product.updateOne(
+                        { _id: item.product },
+                        { $inc: { stock: item.qty }, $set: { inStock: true } },
+                        { session },
+                    );
+                return result;
+            });
+            if (!updatedOrder) return res.status(409).json({ message: 'Order cannot be cancelled' });
 
             // Send cancellation notification email
             try {
@@ -338,7 +259,7 @@ const cancelOrder = async (req, res) => {
 
             res.json({
                 message: 'Order cancelled successfully and stock restored',
-                order: updatedOrder
+                order: updatedOrder,
             });
         } else {
             res.status(404).json({ message: 'Order not found' });
@@ -347,8 +268,6 @@ const cancelOrder = async (req, res) => {
         res.status(500).json({ message: error.message });
     }
 };
-
-
 
 module.exports = {
     addOrderItems,
@@ -359,5 +278,5 @@ module.exports = {
     shipOrder,
     updateOrderToDelivered,
     cancelOrder,
-    updateOrderStatusAdmin
+    updateOrderStatusAdmin,
 };

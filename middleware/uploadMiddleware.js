@@ -5,7 +5,7 @@ const path = require('path');
 // Storage configuration
 const storage = multer.diskStorage({
     destination: function (req, file, cb) {
-        cb(null, 'uploads/'); // Store in uploads folder
+        cb(null, process.env.NODE_ENV==='test'&&process.env.RAP_UPLOAD_DIR||'uploads/'); // Store in uploads folder
     },
     filename: function (req, file, cb) {
         // Generate unique filename
@@ -16,11 +16,12 @@ const storage = multer.diskStorage({
 
 // File filter - only allow images
 const fileFilter = (req, file, cb) => {
-    const allowedTypes = /jpeg|jpg|png|gif|webp/;
+    const allowedTypes = /^\.(jpe?g|png|gif|webp)$/;
     const extname = allowedTypes.test(path.extname(file.originalname).toLowerCase());
-    const mimetype = allowedTypes.test(file.mimetype);
+    const mimetype = /^image\/(jpeg|png|gif|webp)$/.test(file.mimetype);
 
-    if (extname && mimetype) {
+    const subtype=path.extname(file.originalname).toLowerCase().slice(1).replace(/^jpg$/,'jpeg')
+    if (extname && mimetype && file.mimetype==='image/'+subtype) {
         return cb(null, true);
     } else {
         cb(new Error('Only image files are allowed (jpeg, jpg, png, gif, webp)'));

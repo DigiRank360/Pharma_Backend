@@ -54,11 +54,19 @@ const getBannerById = async (req, res) => {
 // @desc    Create banner
 // @route   POST /api/banners
 // @access  Private/Admin
+function validDates(data,prior={}){
+ const start=new Date(data.startDate??prior.startDate??Date.now())
+ const end=data.endDate===undefined?prior.endDate:data.endDate
+ return Number.isFinite(+start)&&(!end||new Date(end)>=start)&&
+    (data.isActive===undefined||typeof data.isActive==='boolean')
+}
 const createBanner = async (req, res) => {
+    if(!validDates(req.body))return res.status(400).json({message:'Invalid date range'});
     try {
         const { title, imageUrl, mobileImageUrl, link, displayOrder, startDate, endDate } = req.body;
 
         const banner = await Banner.create({
+            isActive:req.body.isActive??true,
             title,
             imageUrl,
             mobileImageUrl,
@@ -85,6 +93,7 @@ const updateBanner = async (req, res) => {
             return res.status(404).json({ message: 'Banner not found' });
         }
 
+        if(!validDates(req.body,banner))return res.status(400).json({message:'Invalid date range'});
         banner.title = req.body.title !== undefined ? req.body.title : banner.title;
         banner.imageUrl = req.body.imageUrl || banner.imageUrl;
         banner.mobileImageUrl = req.body.mobileImageUrl !== undefined ? req.body.mobileImageUrl : banner.mobileImageUrl;

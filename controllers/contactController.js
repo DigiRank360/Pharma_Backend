@@ -7,7 +7,8 @@ const submitContactForm = async (req, res) => {
     try {
         const { name, email, message } = req.body;
 
-        if (!name || !email || !message) {
+        if(typeof email!=='string'||email.length>254||!/^\S+@\S+\.\S+$/.test(email))return res.status(400).json({message:'Invalid email'});
+        if (typeof name!=='string'||!name.trim()||name.length>120||typeof message!=='string'||!message.trim()||message.length>2000) {
             return res.status(400).json({ message: 'Please provide name, email, and message' });
         }
 

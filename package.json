@@ -7,7 +7,8 @@
     "start": "node server.js",
     "server": "nodemon server.js",
     "data:import": "node seeder.js",
-    "data:destroy": "node seeder.js -d"
+    "data:destroy": "node seeder.js -d",
+    "admin:create": "node createAdmin.js"
   },
   "keywords": [],
   "author": "",

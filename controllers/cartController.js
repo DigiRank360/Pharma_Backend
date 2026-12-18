@@ -1,4 +1,3 @@
-
 const Cart = require('../models/Cart');
 const Product = require('../models/Product');
 
@@ -12,13 +11,10 @@ const findCart = async (req, sessionId, populate = true) => {
         cart = await Cart.findOne({ user: req.user._id });
     }
 
-    // Fallback to sessionId (handles stale tokens, race conditions)
-    if (!cart && sessionId) {
-        cart = await Cart.findOne({ sessionId });
-    }
+    if (!req.user && sessionId) cart = await Cart.findOne({ sessionId, user: { $exists: false } });
 
     if (cart && populate) {
-        await cart.populate('items.product', 'name images price stock');
+        await cart.populate({path:'items.product',match:{isActive:true},select:'name images price stock'});
     }
 
     return cart;
@@ -30,7 +26,7 @@ const findOrCreateCart = async (req, sessionId) => {
 
     if (!cart) {
         if (req.user) {
-            cart = new Cart({ user: req.user._id, items: [] });
+            cart = new Cart({ user: req.user._id, items: [], expiresAt: null });
         } else if (sessionId) {
             cart = new Cart({ sessionId, items: [] });
         }
@@ -45,9 +41,9 @@ const buildCartResponse = (cart) => {
         return { items: [], itemCount: 0, subtotal: 0, discount: 0, shipping: 0, tax: 0, total: 0 };
     }
 
-    const items = cart.items.map(item => {
+    const items = cart.items.filter(item=>item.product).map((item) => {
         const product = item.product;
-        const price = product?.price || item.price;
+        const price = product?.price ?? item.price;
         const lineTotal = price * item.quantity;
         return {
             _id: item._id,
@@ -55,7 +51,7 @@ const buildCartResponse = (cart) => {
             stock: product?.stock ?? null,
             quantity: item.quantity,
             price: price,
-            lineTotal: lineTotal
+            lineTotal: lineTotal,
         };
     });
 
@@ -68,44 +64,15 @@ const buildCartResponse = (cart) => {
     return { _id: cart._id, items, itemCount, subtotal, discount: 0, shipping, tax, total };
 };
 
-// Helper to extract sessionId from body OR query
 const getSessionId = (req) => {
-    return req.body?.sessionId || req.query?.sessionId || null;
+    const id = req.cookies?.guestCart || req.body?.sessionId || req.query?.sessionId;
+    return typeof id === 'string' && /^[a-zA-Z0-9_-]{20,128}$/.test(id) ? id : null;
 };
 
-// GET /api/cart
-// Unified: if user is logged in AND sessionId is provided, auto-merge guest cart
 const getCart = async (req, res) => {
     try {
         const sessionId = getSessionId(req);
         if (!req.user && !sessionId) return res.json(buildCartResponse(null));
-
-        // Auto-merge: logged-in user with a guest sessionId
-        if (req.user && sessionId) {
-            let userCart = await Cart.findOne({ user: req.user._id });
-            if (!userCart) {
-                userCart = new Cart({ user: req.user._id, items: [] });
-            }
-
-            const guestCart = await Cart.findOne({ sessionId });
-            if (guestCart && guestCart.items.length > 0) {
-                for (const guestItem of guestCart.items) {
-                    const existing = userCart.items.find(
-                        item => item.product.toString() === guestItem.product.toString()
-                    );
-                    if (existing) {
-                        existing.quantity += guestItem.quantity;
-                    } else {
-                        userCart.items.push(guestItem);
-                    }
-                }
-                await Cart.deleteOne({ sessionId });
-            }
-
-            await userCart.save();
-            await userCart.populate('items.product', 'name images price stock');
-            return res.json(buildCartResponse(userCart));
-        }
 
         const cart = await findCart(req, sessionId);
         res.json(buildCartResponse(cart));
@@ -117,20 +84,31 @@ const getCart = async (req, res) => {
 // POST /api/cart/add
 const addToCart = async (req, res) => {
     try {
-        const { productId, quantity } = req.body;
-        const sessionId = getSessionId(req);
+        const { productId, quantity = 1 } = req.body;
+        if (!Number.isSafeInteger(quantity) || quantity < 1)
+            return res.status(400).json({ message: 'Invalid quantity' });
+        let sessionId = getSessionId(req);
+        if (!req.user && !sessionId) {
+            sessionId = require('crypto').randomUUID();
+            res.cookie('guestCart', sessionId, {
+                httpOnly: true,
+                sameSite: 'strict',
+                secure: process.env.NODE_ENV === 'production',
+                maxAge: 604800000,
+            });
+        }
 
         const product = await Product.findById(productId);
-        if (!product) return res.status(404).json({ message: 'Product not found' });
+        if (!product || product.isActive === false) return res.status(404).json({ message: 'Product not found' });
         if (!req.user && !sessionId) return res.status(400).json({ message: 'Login or session required' });
 
         let cart = await findOrCreateCart(req, sessionId);
 
-        const existingItem = cart.items.find(item => item.product.toString() === productId);
+        const existingItem = cart.items.find((item) => item.product.toString() === productId);
         const requestedQuantity = (existingItem?.quantity || 0) + (quantity || 1);
         if (requestedQuantity > product.stock) {
             return res.status(400).json({
-                message: `Only ${product.stock} unit(s) of ${product.name} available`
+                message: `Only ${product.stock} unit(s) of ${product.name} available`,
             });
         }
 
@@ -142,12 +120,12 @@ const addToCart = async (req, res) => {
                 quantity: quantity || 1,
                 price: product.price,
                 name: product.name,
-                image: product.images?.[0] || ''
+                image: product.images?.[0] || '',
             });
         }
 
         await cart.save();
-        await cart.populate('items.product', 'name images price stock');
+        await cart.populate({path:'items.product',match:{isActive:true},select:'name images price stock'});
         res.status(201).json(buildCartResponse(cart));
     } catch (error) {
         res.status(500).json({ message: error.message });
@@ -161,7 +139,8 @@ const updateCartItem = async (req, res) => {
         const { quantity } = req.body;
         const sessionId = getSessionId(req);
 
-        if (quantity < 1) return res.status(400).json({ message: 'Quantity must be at least 1' });
+        if (!Number.isSafeInteger(quantity) || quantity < 1)
+            return res.status(400).json({ message: 'Quantity must be at least 1' });
 
         const cart = await findCart(req, sessionId, false);
         if (!cart) return res.status(404).json({ message: 'Cart not found' });
@@ -170,16 +149,16 @@ const updateCartItem = async (req, res) => {
         if (!item) return res.status(404).json({ message: 'Item not found in cart' });
 
         const product = await Product.findById(item.product);
-        if (!product) return res.status(404).json({ message: 'Product not found' });
+        if (!product || product.isActive === false) return res.status(404).json({ message: 'Product not found' });
         if (quantity > product.stock) {
             return res.status(400).json({
-                message: `Only ${product.stock} unit(s) of ${product.name} available`
+                message: `Only ${product.stock} unit(s) of ${product.name} available`,
             });
         }
 
         item.quantity = quantity;
         await cart.save();
-        await cart.populate('items.product', 'name images price stock');
+        await cart.populate({path:'items.product',match:{isActive:true},select:'name images price stock'});
         res.json(buildCartResponse(cart));
     } catch (error) {
         res.status(500).json({ message: error.message });
@@ -195,9 +174,9 @@ const removeFromCart = async (req, res) => {
         const cart = await findCart(req, sessionId, false);
         if (!cart) return res.json(buildCartResponse(null));
 
-        cart.items = cart.items.filter(item => item._id.toString() !== itemId);
+        cart.items = cart.items.filter((item) => item._id.toString() !== itemId);
         await cart.save();
-        await cart.populate('items.product', 'name images price stock');
+        await cart.populate({path:'items.product',match:{isActive:true},select:'name images price stock'});
         res.json(buildCartResponse(cart));
     } catch (error) {
         res.status(500).json({ message: error.message });
@@ -222,33 +201,40 @@ const clearCart = async (req, res) => {
 // POST /api/cart/merge (requires login)
 const mergeCart = async (req, res) => {
     try {
-        const { sessionId } = req.body;
+        const sessionId = getSessionId(req);
 
         let userCart = await Cart.findOne({ user: req.user._id });
         if (!userCart) {
-            userCart = new Cart({ user: req.user._id, items: [] });
+            userCart = new Cart({ user: req.user._id, items: [], expiresAt: null });
         }
 
         // Merge guest cart items if exists
         if (sessionId) {
-            const guestCart = await Cart.findOne({ sessionId });
+            const guestCart = await Cart.findOne({ sessionId, user: { $exists: false } });
             if (guestCart && guestCart.items.length > 0) {
                 for (const guestItem of guestCart.items) {
                     const existing = userCart.items.find(
-                        item => item.product.toString() === guestItem.product.toString()
+                        (item) => item.product.toString() === guestItem.product.toString(),
                     );
+                    const stock = await Product.findById(guestItem.product);
+                    if (!stock?.isActive || stock.stock < 1) continue;
                     if (existing) {
-                        existing.quantity += guestItem.quantity;
+                        existing.quantity = Math.min(stock.stock, existing.quantity + guestItem.quantity);
                     } else {
+                        guestItem.quantity = Math.min(stock.stock, guestItem.quantity);
                         userCart.items.push(guestItem);
                     }
                 }
-                await Cart.deleteOne({ sessionId });
             }
         }
 
+        userCart.expiresAt = null;
         await userCart.save();
-            await userCart.populate('items.product', 'name images price stock');
+        if (sessionId) {
+            await Cart.deleteOne({ sessionId, user: { $exists: false } });
+            res.clearCookie('guestCart');
+        }
+        await userCart.populate({path:'items.product',match:{isActive:true},select:'name images price stock'});
         res.json(buildCartResponse(userCart));
     } catch (error) {
         res.status(500).json({ message: error.message });

@@ -38,7 +38,7 @@ const sendOrderConfirmation = async (order, userEmail) => {
         };
 
         await transporter.sendMail(mailOptions);
-        console.log('Order confirmation email sent to:', userEmail);
+        console.log('Order confirmation sent');
         return true;
     } catch (error) {
         console.error('Email error:', error.message);

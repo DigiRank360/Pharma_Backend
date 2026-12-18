@@ -15,6 +15,10 @@ const {
 } = require('../controllers/productController');
 const { protect, admin } = require('../middleware/authMiddleware');
 
+router.use((req,res,next)=>{
+    if(req.method!=='GET'||req.query.scope!=='admin')return next();
+    return protect(req,res,()=>admin(req,res,()=>{req.manage=true;next()}));
+});
 router.route('/')
     .get(getProducts)
     .post(protect, admin, createProduct);

@@ -17,8 +17,9 @@ const {
 } = require('../controllers/userController');
 const { protect } = require('../middleware/authMiddleware');
 
-router.post('/', registerUser);
-router.post('/login', authUser);
+const {authLimiter}=require('../middleware/rateLimitMiddleware');
+router.post('/',authLimiter,registerUser);
+router.post('/login', authLimiter,authUser);
 router.post('/logout', logoutUser);
 router.post('/send-otp', sendOTP);
 router.post('/verify-otp', verifyOTP);

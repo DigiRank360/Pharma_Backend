@@ -13,37 +13,37 @@ const getDashboardStats = async (req, res) => {
         const totalOrders = await Order.countDocuments();
 
         // Orders by status
-        const ordersByStatus = await Order.aggregate([
-            { $group: { _id: '$orderStatus', count: { $sum: 1 } } }
-        ]);
+        const ordersByStatus = await Order.aggregate([{ $group: { _id: '$orderStatus', count: { $sum: 1 } } }]);
 
         // Total revenue
         const revenueData = await Order.aggregate([
             { $match: { paymentStatus: 'Paid' } },
-            { $group: { _id: null, total: { $sum: '$totalPrice' } } }
+            { $group: { _id: null, total: { $sum: '$totalPrice' } } },
         ]);
 
         // Recent orders
         const recentOrders = await Order.find({})
+            .select('-paymentResult')
             .populate('user', 'name email')
             .sort({ createdAt: -1 })
             .limit(10);
 
         // Total users
-        const totalUsers = await User.countDocuments();
+        const totalUsers = await User.countDocuments({ isAdmin: { $ne: true } });
+        const totalCategories = await require('../models/Category').countDocuments();
         const totalProducts = await Product.countDocuments();
 
         // New Users this month
         const thirtyDaysAgo = new Date();
         thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-        const newUsers = await User.countDocuments({ createdAt: { $gte: thirtyDaysAgo } });
+        const newUsers = await User.countDocuments({ isAdmin: { $ne: true }, createdAt: { $gte: thirtyDaysAgo } });
 
         // Low stock products
         const outOfStockProducts = await Product.countDocuments({ stock: { $lte: 0 } });
         const lowStockProducts = await Product.countDocuments({ stock: { $gt: 0, $lte: 10 } });
 
         // Top Products by Revenue
-        const topProducts = await Object.values(mongoose.connection.models).find(m => m.modelName === 'Order').aggregate([
+        const topProducts = await Order.aggregate([
             { $match: { paymentStatus: 'Paid' } },
             { $unwind: '$orderItems' },
             {
@@ -51,30 +51,19 @@ const getDashboardStats = async (req, res) => {
                     _id: '$orderItems.product',
                     name: { $first: '$orderItems.name' },
                     sales: { $sum: '$orderItems.qty' },
-                    revenue: { $sum: { $multiply: ['$orderItems.price', '$orderItems.qty'] } }
-                }
+                    revenue: { $sum: { $multiply: ['$orderItems.price', '$orderItems.qty'] } },
+                },
             },
             { $sort: { revenue: -1 } },
             { $limit: 4 },
-            {
-                $lookup: {
-                    from: 'products',
-                    localField: '_id',
-                    foreignField: '_id',
-                    as: 'productDetails'
-                }
-            },
-            { $unwind: { path: '$productDetails', preserveNullAndEmptyArrays: true } },
             {
                 $project: {
                     _id: 1,
                     name: 1,
                     sales: 1,
                     revenue: 1,
-                    rating: { $ifNull: ['$productDetails.rating', 0] },
-                    trend: { $literal: 'up' }
-                }
-            }
+                },
+            },
         ]);
 
         res.json({
@@ -85,9 +74,10 @@ const getDashboardStats = async (req, res) => {
             totalUsers,
             newUsers,
             totalProducts,
+            totalCategories,
             outOfStockProducts,
             lowStockProducts,
-            topProducts
+            topProducts,
         });
     } catch (error) {
         res.status(500).json({ message: error.message });
@@ -105,19 +95,32 @@ const getAllOrders = async (req, res) => {
         const limitNum = parseInt(limit);
         const skip = (pageNum - 1) * limitNum;
 
-        const orders = await Order.find({})
+        const filter = {};
+        if (req.query.status) filter.orderStatus = String(req.query.status);
+        if (req.query.search) {
+            const term = String(req.query.search).trim().slice(0, 100);
+            const re = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+            filter.$or = [
+                { 'shippingAddress.name': re },
+                { trackingNumber: re },
+                { user: { $in: await User.find({ $or: [{ email: re }, { name: re }] }).distinct('_id') } },
+            ];
+            if (mongoose.isObjectIdOrHexString(term)) filter.$or.push({ _id: term });
+        }
+        const orders = await Order.find(filter)
+            .select('-paymentResult')
             .populate('user', 'name email')
             .sort({ createdAt: -1 })
             .skip(skip)
             .limit(limitNum);
 
-        const totalOrders = await Order.countDocuments();
+        const totalOrders = await Order.countDocuments(filter);
 
         res.json({
             orders,
             page: pageNum,
             pages: Math.ceil(totalOrders / limitNum),
-            total: totalOrders
+            total: totalOrders,
         });
     } catch (error) {
         res.status(500).json({ message: error.message });
@@ -131,12 +134,12 @@ const getOrderStats = async (req, res) => {
     try {
         // Orders by status
         const byStatus = await Order.aggregate([
-            { $group: { _id: '$orderStatus', count: { $sum: 1 }, total: { $sum: '$totalPrice' } } }
+            { $group: { _id: '$orderStatus', count: { $sum: 1 }, total: { $sum: '$totalPrice' } } },
         ]);
 
         // Orders by payment method
         const byPaymentMethod = await Order.aggregate([
-            { $group: { _id: '$paymentMethod', count: { $sum: 1 }, total: { $sum: '$totalPrice' } } }
+            { $group: { _id: '$paymentMethod', count: { $sum: 1 }, total: { $sum: '$totalPrice' } } },
         ]);
 
         // Daily orders (last 30 days)
@@ -149,16 +152,16 @@ const getOrderStats = async (req, res) => {
                 $group: {
                     _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
                     count: { $sum: 1 },
-                    revenue: { $sum: '$totalPrice' }
-                }
+                    revenue: { $sum: '$totalPrice' },
+                },
             },
-            { $sort: { _id: 1 } }
+            { $sort: { _id: 1 } },
         ]);
 
         res.json({
             byStatus,
             byPaymentMethod,
-            dailyOrders
+            dailyOrders,
         });
     } catch (error) {
         res.status(500).json({ message: error.message });
@@ -171,7 +174,8 @@ const getOrderStats = async (req, res) => {
 const getAllPayments = async (req, res) => {
     try {
         const payments = await Payment.find({})
-            .populate('orderId')
+            .select('orderId amount createdAt status')
+            .populate('orderId', 'paymentMethod paymentStatus')
             .sort({ createdAt: -1 });
 
         res.json(payments);
@@ -187,18 +191,18 @@ const getPaymentStats = async (req, res) => {
     try {
         // Payments by status
         const byStatus = await Payment.aggregate([
-            { $group: { _id: '$status', count: { $sum: 1 }, total: { $sum: '$amount' } } }
+            { $group: { _id: '$status', count: { $sum: 1 }, total: { $sum: '$amount' } } },
         ]);
 
         // Total paid amount
         const totalPaid = await Payment.aggregate([
             { $match: { status: 'Paid' } },
-            { $group: { _id: null, total: { $sum: '$amount' } } }
+            { $group: { _id: null, total: { $sum: '$amount' } } },
         ]);
 
         res.json({
             byStatus,
-            totalPaid: totalPaid[0]?.total || 0
+            totalPaid: totalPaid[0]?.total || 0,
         });
     } catch (error) {
         res.status(500).json({ message: error.message });
@@ -210,7 +214,7 @@ const getPaymentStats = async (req, res) => {
 // @access  Private/Admin
 const getAllUsers = async (req, res) => {
     try {
-        const users = await User.find({}).select('-password').sort({ createdAt: -1 });
+        const users = await User.find({}).select('name email isAdmin createdAt').sort({ createdAt: -1 });
         res.json(users);
     } catch (error) {
         res.status(500).json({ message: error.message });
@@ -220,45 +224,43 @@ const getAllUsers = async (req, res) => {
 // @desc    Toggle user admin status
 // @route   PUT /api/admin/users/:id/toggle
 // @access  Private/Admin
-const toggleUserAdmin = async (req, res) => {
-    try {
-        const user = await User.findById(req.params.id);
-
-        if (!user) {
-            return res.status(404).json({ message: 'User not found' });
-        }
-
-        user.isAdmin = !user.isAdmin;
-        const updatedUser = await user.save();
-
-        res.json({
-            _id: updatedUser._id,
-            name: updatedUser.name,
-            email: updatedUser.email,
-            isAdmin: updatedUser.isAdmin
+// Both role operations touch the acting administrator to serialize conflicting demotions.
+function manageUser(remove) {
+    return async (req, res) => {
+        const id = req.params.id;
+        if (String(req.user._id) === id) return res.status(409).json({ message: 'Cannot modify your own access' });
+        const result = await User.db.transaction(async (session) => {
+            const actor = await User.updateOne(
+                { _id: req.user._id, isAdmin: true },
+                { $currentDate: { updatedAt: true } },
+                { session, timestamps: false },
+            );
+            if (!actor.matchedCount) return { error: 'Administrator access required' };
+            const user = await User.findById(id).session(session);
+            if (!user) return { error: 'User unavailable' };
+            if (user.isAdmin && (await User.countDocuments({ isAdmin: true }).session(session)) <= 1)
+                return { error: 'Last administrator protected' };
+            if (remove) {
+                if (user.isAdmin) return { error: 'Remove administrator privileges first' };
+                for (const model of [Order, Product, require('../models/Return'), require('../models/Review')]) {
+                    if (await model.exists({ user: id }).session(session))
+                        return { error: 'User has related records' };
+                }
+                await user.deleteOne({ session });
+                return { message: 'User removed' };
+            }
+            if (req.body?.expectedAdmin !== undefined && req.body.expectedAdmin !== user.isAdmin)
+                return { error: 'Role changed. Refresh first' };
+            user.isAdmin = !user.isAdmin;
+            await user.save({ session });
+            return { _id: user._id, name: user.name, isAdmin: user.isAdmin };
         });
-    } catch (error) {
-        res.status(500).json({ message: error.message });
-    }
-};
-
-// @desc    Delete user
-// @route   DELETE /api/admin/users/:id
-// @access  Private/Admin
-const deleteUser = async (req, res) => {
-    try {
-        const user = await User.findById(req.params.id);
-
-        if (!user) {
-            return res.status(404).json({ message: 'User not found' });
-        }
-
-        await user.deleteOne();
-        res.json({ message: 'User removed' });
-    } catch (error) {
-        res.status(500).json({ message: error.message });
-    }
-};
+        if (result.error) return res.status(409).json({ message: result.error });
+        res.json(result);
+    };
+}
+const toggleUserAdmin = manageUser(false);
+const deleteUser = manageUser(true);
 
 module.exports = {
     getDashboardStats,
@@ -268,5 +270,5 @@ module.exports = {
     getPaymentStats,
     getAllUsers,
     toggleUserAdmin,
-    deleteUser
+    deleteUser,
 };

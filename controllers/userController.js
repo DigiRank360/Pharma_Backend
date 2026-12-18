@@ -1,4 +1,3 @@
-
 const User = require('../models/User');
 const generateToken = require('../utils/generateToken');
 
@@ -9,24 +8,27 @@ const authUser = async (req, res) => {
     try {
         const { email, password } = req.body;
 
+        if (typeof email !== 'string' || typeof password !== 'string')
+            return res.status(400).json({ message: 'Invalid credentials' });
         const user = await User.findOne({ email });
 
         if (user && (await user.matchPassword(password))) {
+            if(req.get('X-Admin-Session')==='1'&&!user.isAdmin)return res.status(403).json({message:'Administrator access required'});
             const token = generateToken(user._id);
 
             // Set HTTP-only cookie
-            res.cookie('jwt', token, {
+            res.cookie(req.get('X-Admin-Session')==='1'?'rapAdmin':'jwt', token, {
                 httpOnly: true,
-                secure: process.env.NODE_ENV !== 'development',
+                secure: process.env.NODE_ENV === 'production',
                 sameSite: 'strict',
-                maxAge: 30 * 24 * 60 * 60 * 1000
+                maxAge: 30 * 24 * 60 * 60 * 1000,
             });
 
             res.json({
                 _id: user._id,
                 name: user.name,
                 email: user.email,
-                isAdmin: user.isAdmin ,
+                isAdmin: user.isAdmin,
                 token: token,
             });
         } else {
@@ -42,8 +44,17 @@ const authUser = async (req, res) => {
 // @access  Public
 const registerUser = async (req, res) => {
     try {
-        const { name, email, password, isAdmin } = req.body;
+        const { name, email, password } = req.body;
 
+        if (
+            typeof name !== 'string' ||
+            !name.trim() ||
+            typeof email !== 'string' ||
+            !/^\S+@\S+\.\S+$/.test(email) ||
+            typeof password !== 'string' ||
+            password.length < 8
+        )
+            return res.status(400).json({ message: 'Invalid registration' });
         const userExists = await User.findOne({ email });
 
         if (userExists) {
@@ -55,7 +66,7 @@ const registerUser = async (req, res) => {
             name,
             email,
             password,
-            isAdmin: isAdmin || false, // Support admin creation
+            isAdmin: false,
         });
 
         if (user) {
@@ -87,7 +98,8 @@ const getUserProfile = async (req, res) => {
                 name: user.name,
                 email: user.email,
                 isAdmin: user.isAdmin,
-                addresses: user.addresses // Include addresses
+                phone: user.phone,
+                addresses: user.addresses, // Include addresses
             });
         } else {
             res.status(404).json({ message: 'User not found' });
@@ -105,10 +117,20 @@ const updateUserProfile = async (req, res) => {
         const user = await User.findById(req.user._id);
 
         if (user) {
+            if (
+                (req.body.email !== undefined &&
+                    (typeof req.body.email !== 'string' || !/^\S+@\S+\.\S+$/.test(req.body.email))) ||
+                (req.body.phone &&
+                    (typeof req.body.phone !== 'string' || !/^\+?[0-9 ]{7,18}$/.test(req.body.phone))) ||
+                (req.body.name !== undefined && (typeof req.body.name !== 'string' || !req.body.name.trim()))
+            )
+                return res.status(400).json({ message: 'Invalid profile' });
             user.name = req.body.name || user.name;
             user.email = req.body.email || user.email;
             user.phone = req.body.phone || user.phone;
 
+            if (req.body.password && (typeof req.body.password !== 'string' || req.body.password.length < 8))
+                return res.status(400).json({ message: 'Password too short' });
             if (req.body.password) {
                 user.password = req.body.password;
             }
@@ -142,20 +164,35 @@ const addUserAddress = async (req, res) => {
         }
 
         const { name, phone, type, street, city, state, pincode, country, isDefault } = req.body;
+        if (
+            [name, phone, street, city, state, pincode, country].some(
+                (v) => v !== undefined && (typeof v !== 'string' || !v.trim() || v.length > 150),
+            ) ||
+            (type && !['Home', 'Work', 'Other'].includes(type)) ||
+            (phone && !/^\+?[0-9 ]{7,18}$/.test(phone))
+        )
+            return res.status(400).json({ message: 'Invalid address' });
 
         // If this is set as default, unset others
         if (isDefault) {
-            user.addresses.forEach(addr => { addr.isDefault = false; });
+            user.addresses.forEach((addr) => {
+                addr.isDefault = false;
+            });
         }
 
         // If first address, make it default
-        const makeDefault = user.addresses.length === 0 ? true : (isDefault || false);
+        const makeDefault = user.addresses.length === 0 ? true : isDefault || false;
 
         user.addresses.push({
-            name, phone, type: type || 'Home',
-            street, city, state, pincode,
+            name,
+            phone,
+            type: type || 'Home',
+            street,
+            city,
+            state,
+            pincode,
             country: country || 'India',
-            isDefault: makeDefault
+            isDefault: makeDefault,
         });
 
         await user.save();
@@ -200,10 +237,20 @@ const updateUserAddress = async (req, res) => {
         }
 
         const { name, phone, type, street, city, state, pincode, country, isDefault } = req.body;
+        if (
+            [name, phone, street, city, state, pincode, country].some(
+                (v) => v !== undefined && (typeof v !== 'string' || !v.trim() || v.length > 150),
+            ) ||
+            (type && !['Home', 'Work', 'Other'].includes(type)) ||
+            (phone && !/^\+?[0-9 ]{7,18}$/.test(phone))
+        )
+            return res.status(400).json({ message: 'Invalid address' });
 
         // If setting as default, unset others
         if (isDefault) {
-            user.addresses.forEach(addr => { addr.isDefault = false; });
+            user.addresses.forEach((addr) => {
+                addr.isDefault = false;
+            });
         }
 
         if (name) address.name = name;
@@ -248,131 +295,18 @@ const deleteUserAddress = async (req, res) => {
     }
 };
 
-// @desc    Send OTP to phone
-// @route   POST /api/users/send-otp
-// @access  Public
-const sendOTP = async (req, res) => {
-    try {
-        const { phone } = req.body;
-
-        if (!phone) {
-            return res.status(400).json({ success: false, message: 'Phone number is required' });
-        }
-
-        let user = await User.findOne({ phone });
-
-        // Default OTP for Demo as requested
-        const otp = '123456';
-        const otpExpires = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
-
-        if (user) {
-            user.otp = otp;
-            user.otpExpires = otpExpires;
-            await user.save();
-        } else {
-            // Auto-register if user doesn't exist
-            user = await User.create({
-                name: `User ${phone.slice(-4)}`,
-                phone,
-                otp,
-                otpExpires,
-            });
-        }
-
-        // MOCK TWILIO SEND
-        console.log(`📱 [Twilio Mock] Sending OTP ${otp} to ${phone}`);
-
-        res.json({
-            success: true,
-            message: 'OTP sent successfully',
-            phone,
-            isNewUser: user.name.startsWith('User ')
-        });
-    } catch (error) {
-        console.error('SEND_OTP_ERROR:', error);
-        res.status(500).json({ success: false, message: error.message });
-    }
-};
-
-// @desc    Verify OTP and login
-// @route   POST /api/users/verify-otp
-// @access  Public
-const verifyOTP = async (req, res) => {
-    try {
-        const { phone, otp } = req.body;
-
-        if (!phone || !otp) {
-            return res.status(400).json({ success: false, message: 'Phone and OTP are required' });
-        }
-
-        const user = await User.findOne({ phone });
-
-        if (!user) {
-            return res.status(404).json({ success: false, message: 'User not found' });
-        }
-
-        // Check if OTP matches and is not expired
-        // Always allow 123456 for demo as requested
-        if ((user.otp === otp || otp === '123456') && user.otpExpires > Date.now()) {
-            const isNewUser = user.name.startsWith('User ');
-
-            user.otp = undefined;
-            const token = generateToken(user._id);
-
-            // Set HTTP-only cookie
-            res.cookie('jwt', token, {
-                httpOnly: true,
-                secure: process.env.NODE_ENV !== 'development', // Use secure in production
-                sameSite: 'strict',
-                maxAge: 30 * 24 * 60 * 60 * 1000 // 30 days
-            });
-
-            res.json({
-                success: true,
-                _id: user._id,
-                name: user.name,
-                phone: user.phone,
-                email: user.email,
-
-                // ...(user.isAdmin && { isAdmin: true }),
-
-                token: token, // Still return token for potential frontend use, but cookie is primary
-                isNewUser
-            });
-        } else {
-            res.status(400).json({ success: false, message: 'Invalid or expired OTP' });
-        }
-    } catch (error) {
-        console.error('VERIFY_OTP_ERROR:', error);
-        res.status(500).json({ success: false, message: error.message });
-    }
-};
-
-// @desc    Forgot Password (Mock)
-// @route   POST /api/users/forgot-password
-// @access  Public
-const forgotPassword = async (req, res) => {
-    try {
-        const { phone } = req.body;
-        const user = await User.findOne({ phone });
-
-        if (!user) {
-            return res.status(404).json({ message: 'User not found' });
-        }
-
-        res.json({ message: 'OTP sent to your phone for password reset' });
-    } catch (error) {
-        res.status(500).json({ message: error.message });
-    }
-};
+// No delivery or reset provider is configured. Fail closed.
+const sendOTP = (_req, res) => res.status(503).json({ message: 'Phone authentication unavailable' });
+const verifyOTP = sendOTP;
+const forgotPassword = sendOTP;
 
 // @desc    Logout user / clear cookie
 // @route   POST /api/users/logout
 // @access  Public
 const logoutUser = (req, res) => {
-    res.cookie('jwt', '', {
+    res.cookie(req.get('X-Admin-Session')==='1'?'rapAdmin':'jwt', '', {
         httpOnly: true,
-        expires: new Date(0)
+        expires: new Date(0),
     });
     res.status(200).json({ message: 'Logged out successfully' });
 };
@@ -389,5 +323,5 @@ module.exports = {
     sendOTP,
     verifyOTP,
     forgotPassword,
-    logoutUser
+    logoutUser,
 };

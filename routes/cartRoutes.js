@@ -1,4 +1,3 @@
-
 const express = require('express');
 const router = express.Router();
 const {
@@ -7,7 +6,7 @@ const {
     updateCartItem,
     removeFromCart,
     clearCart,
-    mergeCart
+    mergeCart,
 } = require('../controllers/cartController');
 const { protect } = require('../middleware/authMiddleware');
 
@@ -28,10 +27,8 @@ const optionalAuth = async (req, res, next) => {
             const jwt = require('jsonwebtoken');
             const User = require('../models/User');
 
-            const secret = process.env.JWT_SECRET || 'laptopwale_dev_secret';
-            if (!process.env.JWT_SECRET) {
-                console.warn('Warning: JWT_SECRET not set. Using fallback secret. Set JWT_SECRET in production.');
-            }
+            const secret = process.env.JWT_SECRET;
+            if (!secret) throw new Error('JWT configuration required');
 
             const decoded = jwt.verify(token, secret);
             req.user = await User.findById(decoded.id).select('-password');
@@ -44,10 +41,10 @@ const optionalAuth = async (req, res, next) => {
 
 // Public routes with optional auth
 router.get('/', optionalAuth, getCart);
-router.post('/', optionalAuth, addToCart);          // Allow POST to /api/cart
-router.post('/add', optionalAuth, addToCart);       // Alternative route
+router.post('/', optionalAuth, addToCart); // Allow POST to /api/cart
+router.post('/add', optionalAuth, addToCart); // Alternative route
 router.put('/:itemId', optionalAuth, updateCartItem);
-router.delete('/clear', optionalAuth, clearCart);   // Must be before /:itemId
+router.delete('/clear', optionalAuth, clearCart); // Must be before /:itemId
 router.delete('/:itemId', optionalAuth, removeFromCart);
 
 // Logged-in only

@@ -11,10 +11,13 @@ const getProducts = async (req, res) => {
 
         // Build query object for base search (excluding price filter)
         let baseQuery = {};
+        if(!req.manage)baseQuery.isActive=true;
+        if(!Number.isSafeInteger(Number(page))||page<1||!Number.isSafeInteger(Number(limit))||limit<1||limit>200)return res.status(400).json({message:'Invalid pagination'});
+        const literal=value=>String(value).slice(0,120).replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
 
         // Search by name (case-insensitive)
         if (search) {
-            baseQuery.name = { $regex: search, $options: 'i' };
+            baseQuery.name = { $regex: literal(search), $options: 'i' };
         }
 
         // Filter by category (supports both ObjectId and category name)
@@ -23,7 +26,7 @@ const getProducts = async (req, res) => {
                 baseQuery.categoryId = new mongoose.Types.ObjectId(category);
             } else {
                 // Lookup category by name
-                const categoryDoc = await Category.findOne({ name: { $regex: new RegExp(`^${category}$`, 'i') } });
+                const categoryDoc = await Category.findOne({ name: { $regex: new RegExp(`^${literal(category)}$`, 'i') } });
                 if (categoryDoc) {
                     baseQuery.categoryId = categoryDoc._id;
                 } else {
@@ -33,7 +36,7 @@ const getProducts = async (req, res) => {
         }
 
         // Filter by active status
-        if (active !== undefined && active !== '') {
+        if (req.manage && active !== undefined && active !== '') {
             baseQuery.isActive = active === 'true';
         }
 
@@ -90,8 +93,16 @@ const getProducts = async (req, res) => {
         // Get total count for metadata
         const totalProducts = await Product.countDocuments(query);
 
+        // Ignore legacy placeholder rating defaults.
+        const stats = await require('../models/Review').aggregate([
+            { $match: { product: { $in: products.map(p => p._id) } } },
+            { $group: { _id: '$product', rating: { $avg: '$rating' }, reviews: { $sum: 1 } } }
+        ]);
         res.json({
-            products,
+            products: products.map(p => {
+                const stat = stats.find(s => String(s._id) === String(p._id));
+                return { ...p.toObject(), verifiedRating: stat?.rating, verifiedCount: stat?.reviews };
+            }),
             page: pageNum,
             pages: Math.ceil(totalProducts / limitNum),
             total: totalProducts,
@@ -109,7 +120,7 @@ const getProducts = async (req, res) => {
 // @access  Public
 const getTrendingProducts = async (req, res) => {
     try {
-        const products = await Product.find({ isTrending: true })
+        const products = await Product.find({ isTrending: true,isActive:true })
             .sort({ createdAt: -1 })
             .limit(8); // Limit to top 8 trending products
 
@@ -126,7 +137,7 @@ const getProductById = async (req, res) => {
     try {
         const product = await Product.findById(req.params.id);
 
-        if (product) {
+        if (product && (req.manage||product.isActive)) {
             res.json(product);
         } else {
             res.status(404).json({ message: 'Product not found' });
@@ -141,7 +152,7 @@ const getProductById = async (req, res) => {
 // @access  Public
 const getRelatedProducts = async (req, res) => {
     try {
-        const product = await Product.findById(req.params.id);
+        const product = await Product.findOne({_id:req.params.id,isActive:true});
         if (!product) {
             return res.status(404).json({ message: 'Product not found' });
         }
@@ -194,7 +205,14 @@ const deleteProduct = async (req, res) => {
 // @desc    Create a product
 // @route   POST /api/products
 // @access  Private/Admin
+function invalidFields(data){
+    const {price,mrp,stock}=data;
+    return (stock!==undefined&&(!Number.isSafeInteger(stock)||stock<0))||
+      [price,mrp].some(n=>n!==undefined&&(!Number.isFinite(n)||n<0))||
+      (mrp>0&&price>mrp)||['isActive','isTrending','isCODAvailable'].some(k=>k in data&&typeof data[k]!=='boolean');
+}
 const createProduct = async (req, res) => {
+    if(invalidFields(req.body))return res.status(400).json({message:'Check price, MRP and whole stock quantity'});
     try {
         const {
             sku,
@@ -209,11 +227,6 @@ const createProduct = async (req, res) => {
             mrp,
             discount
         } = req.body;
-
-        // Log incoming body for debugging (non-production)
-        console.debug('CreateProduct payload:', {
-            sku, name, price, categoryId, description
-        });
 
         // Validate required fields more robustly (allow price=0)
         const missing = [];
@@ -272,8 +285,8 @@ const createProduct = async (req, res) => {
             isTrending: req.body.isTrending || false,
             isActive: req.body.isActive !== undefined ? req.body.isActive : true,
             isCODAvailable: req.body.isCODAvailable !== undefined ? req.body.isCODAvailable : true,
-            reviewCount: 12,
-            rating: 4.5
+            reviewCount: 0,
+            rating: 0
         });
 
         const createdProduct = await product.save();
@@ -293,6 +306,7 @@ const createProduct = async (req, res) => {
 // @route   PUT /api/products/:id
 // @access  Private/Admin
 const updateProduct = async (req, res) => {
+    if(invalidFields(req.body))return res.status(400).json({message:'Check price, MRP and whole stock quantity'});
     try {
         const { sku, categoryId, price } = req.body;
 
@@ -302,6 +316,7 @@ const updateProduct = async (req, res) => {
             return res.status(404).json({ message: 'Product not found' });
         }
 
+        if(req.body.expectedStock!==undefined&&req.body.expectedStock!==product.stock)return res.status(409).json({message:'Inventory changed. Reload before editing.'});
         // Validate SKU uniqueness if being updated
         if (sku && sku !== product.sku) {
             const skuExists = await Product.findOne({ sku });
@@ -365,6 +380,8 @@ const updateProduct = async (req, res) => {
         product.isActive = req.body.isActive !== undefined ? req.body.isActive : product.isActive;
         product.isCODAvailable = req.body.isCODAvailable !== undefined ? req.body.isCODAvailable : product.isCODAvailable;
 
+        if(req.body.stock!==undefined && req.body.expectedStock!==undefined)
+            product.$where={stock:req.body.expectedStock};
         const updatedProduct = await product.save();
         res.json(updatedProduct);
     } catch (error) {
@@ -380,12 +397,14 @@ const updateProduct = async (req, res) => {
 // @access  Private
 const createReview = async (req, res) => {
     const { rating, comment } = req.body;
+    if(!Number.isInteger(Number(rating))||rating<1||rating>5||typeof comment!=='string'||!comment.trim()||comment.length>1000)
+        return res.status(400).json({message:'Invalid review'});
     const Review = require('../models/Review');
 
     try {
         const product = await Product.findById(req.params.id);
 
-        if (!product) {
+        if (!product?.isActive) {
             return res.status(404).json({ message: 'Product not found' });
         }
 
@@ -426,6 +445,7 @@ const createReview = async (req, res) => {
 // @access  Public
 const getReviews = async (req, res) => {
     try {
+        if(!req.manage&&!await Product.exists({_id:req.params.id,isActive:true}))return res.status(404).json({message:'Product not found'});
         const Review = require('../models/Review');
         const reviews = await Review.find({ product: req.params.id })
             .populate('user', 'name')
@@ -443,7 +463,7 @@ const getReviews = async (req, res) => {
 const deleteReview = async (req, res) => {
     try {
         const Review = require('../models/Review');
-        const review = await Review.findById(req.params.reviewId);
+        const review = await Review.findOne({_id:req.params.reviewId,product:req.params.id});
 
         if (!review) {
             return res.status(404).json({ message: 'Review not found' });

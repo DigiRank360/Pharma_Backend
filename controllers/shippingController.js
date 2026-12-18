@@ -122,50 +122,13 @@ const shipWithShiprocket = asyncHandler(async (req, res) => {
 // @desc    Ship order manually (without Shiprocket)
 // @route   PUT /api/shipping/:orderId/manual-ship
 // @access  Private/Admin
-const shipManually = asyncHandler(async (req, res) => {
-    const { trackingNumber, courierName, courierPhone } = req.body;
-
-    const order = await Order.findById(req.params.orderId);
-
-    if (!order) {
-        res.status(404);
-        throw new Error('Order not found');
-    }
-
-    if (order.orderStatus !== 'Processing') {
-        res.status(400);
-        throw new Error('Order must be in Processing state');
-    }
-
-    // Update order with manual tracking details
-    order.orderStatus = 'Shipped';
-    order.trackingNumber = trackingNumber || '';
-    order.courierDetails = {
-        provider: 'Manual',
-        courierName: courierName || 'Local Courier',
-        courierPhone: courierPhone || ''
-    };
-
-    order.trackingUpdates.push({
-        status: 'Shipped',
-        timestamp: new Date(),
-        description: 'Order shipped manually',
-        courierRemarks: `Courier: ${courierName || 'Local Courier'}`
-    });
-
-    const updatedOrder = await order.save();
-
-    res.json({
-        message: 'Order shipped successfully (manual)',
-        order: updatedOrder
-    });
-});
+const shipManually = require('./orderController').shipOrder;
 
 // @desc    Get real-time tracking for order
 // @route   GET /api/shipping/track/:orderId
 // @access  Public (with order ID)
 const getOrderTracking = asyncHandler(async (req, res) => {
-    const order = await Order.findById(req.params.orderId)
+    const order = await Order.findOne({_id:req.params.orderId,...(req.user.isAdmin?{}:{user:req.user._id})})
         .select('orderStatus trackingNumber courierDetails trackingUpdates isDelivered deliveredAt');
 
     if (!order) {
@@ -175,7 +138,7 @@ const getOrderTracking = asyncHandler(async (req, res) => {
 
     // If Shiprocket, get live tracking
     let liveTracking = null;
-    if (order.courierDetails?.provider === 'Shiprocket' && order.trackingNumber) {
+    if (process.env.SHIPROCKET_TRACKING_ENABLED==='true' && order.courierDetails?.provider === 'Shiprocket' && order.trackingNumber) {
         const trackingResult = await trackShipment(order.trackingNumber);
         if (trackingResult.success) {
             liveTracking = trackingResult;
@@ -199,7 +162,7 @@ const getOrderTracking = asyncHandler(async (req, res) => {
         } : null,
 
         // Historical tracking updates
-        trackingHistory: order.trackingUpdates.sort((a, b) => b.timestamp - a.timestamp)
+        trackingHistory: (order.trackingUpdates||[]).sort((a, b) => b.timestamp - a.timestamp)
     });
 });
 

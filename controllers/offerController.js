@@ -1,4 +1,3 @@
-
 const Offer = require('../models/Offer');
 
 // @desc    Get active offers
@@ -10,10 +9,10 @@ const getOffers = async (req, res) => {
         const offers = await Offer.find({
             isActive: true,
             startDate: { $lte: now },
-            endDate: { $gte: now }
+            endDate: { $gte: now },
         });
 
-        res.json(offers);
+        res.json(offers.filter((o) => !o.usageLimit || o.usedCount < o.usageLimit));
     } catch (error) {
         res.status(500).json({ message: error.message });
     }
@@ -51,71 +50,76 @@ const getOfferById = async (req, res) => {
 // @desc    Validate coupon code
 // @route   POST /api/offers/validate
 // @access  Public
+async function quoteOffer(code, amount, session = null) {
+    const invalid = (message) => {
+        throw Object.assign(new Error(message), { status: 400 });
+    };
+    if (typeof code !== 'string' || !Number.isFinite(amount) || amount < 0) invalid('Invalid coupon input');
+    const now = new Date();
+    const offer = await Offer.findOne({
+        code: code.trim().toUpperCase(),
+        isActive: true,
+        startDate: { $lte: now },
+        endDate: { $gte: now },
+    }).session(session);
+    if (!offer || (offer.usageLimit && offer.usedCount >= offer.usageLimit)) invalid('Coupon unavailable');
+    if (amount < offer.minOrderAmount) invalid('Minimum order amount not met');
+    const raw =
+        offer.discountType === 'percentage'
+            ? Math.min((amount * offer.discountValue) / 100, offer.maxDiscount ?? Infinity)
+            : offer.discountValue;
+    return { offer, discount: Math.min(amount, Math.max(0, Math.round(raw))) };
+}
+
 const validateOffer = async (req, res) => {
     try {
         const { code, orderAmount } = req.body;
 
-        const offer = await Offer.findOne({ code: code.toUpperCase() });
-
-        if (!offer) {
-            return res.status(404).json({ message: 'Invalid coupon code' });
-        }
-
-        // Check if active
-        if (!offer.isActive) {
-            return res.status(400).json({ message: 'Coupon is not active' });
-        }
-
-        // Check dates
-        const now = new Date();
-        if (now < offer.startDate || now > offer.endDate) {
-            return res.status(400).json({ message: 'Coupon has expired' });
-        }
-
-        // Check usage limit
-        if (offer.usageLimit && offer.usedCount >= offer.usageLimit) {
-            return res.status(400).json({ message: 'Coupon usage limit reached' });
-        }
-
-        // Check minimum order amount
-        if (orderAmount < offer.minOrderAmount) {
-            return res.status(400).json({
-                message: `Minimum order amount of ₹${offer.minOrderAmount} required`
-            });
-        }
-
-        // Calculate discount
-        let discount = 0;
-        if (offer.discountType === 'percentage') {
-            discount = (orderAmount * offer.discountValue) / 100;
-            if (offer.maxDiscount && discount > offer.maxDiscount) {
-                discount = offer.maxDiscount;
-            }
-        } else {
-            discount = offer.discountValue;
-        }
-
+        const { offer, discount } = await quoteOffer(code, orderAmount);
         res.json({
             valid: true,
             offer: {
                 code: offer.code,
                 title: offer.title,
                 discountType: offer.discountType,
-                discountValue: offer.discountValue
+                discountValue: offer.discountValue,
             },
-            discount: Math.round(discount)
+            discount: Math.round(discount),
         });
     } catch (error) {
-        res.status(500).json({ message: error.message });
+        res.status(error.status || 500).json({ message: error.message });
     }
 };
 
 // @desc    Create offer
 // @route   POST /api/offers
 // @access  Private/Admin
+function validDates(data, prior = {}) {
+    const start = new Date(data.startDate ?? prior.startDate ?? Date.now());
+    const end = data.endDate === undefined ? prior.endDate : data.endDate;
+    const merged = { ...(prior.toObject?.() || {}), ...data };
+    if (
+        !end ||
+        !merged.code?.trim() ||
+        !Number.isFinite(merged.discountValue) ||
+        merged.discountValue <= 0 ||
+        (merged.discountType === 'percentage' && merged.discountValue > 100) ||
+        merged.minOrderAmount < 0 ||
+        merged.maxDiscount < 0 ||
+        (merged.usageLimit != null && (!Number.isSafeInteger(merged.usageLimit) || merged.usageLimit < 1))
+    )
+        return false;
+    return (
+        Number.isFinite(+start) &&
+        (!end || new Date(end) >= start) &&
+        (data.isActive === undefined || typeof data.isActive === 'boolean')
+    );
+}
 const createOffer = async (req, res) => {
+    if (!validDates(req.body)) return res.status(400).json({ message: 'Invalid date range' });
     try {
-        const { title, code, discountType, discountValue, minOrderAmount, maxDiscount, endDate, usageLimit } = req.body;
+        const { title, code, discountType, discountValue, minOrderAmount, maxDiscount, endDate, usageLimit } =
+            req.body;
 
         const offerExists = await Offer.findOne({ code: code.toUpperCase() });
         if (offerExists) {
@@ -123,14 +127,16 @@ const createOffer = async (req, res) => {
         }
 
         const offer = await Offer.create({
+            isActive: req.body.isActive ?? true,
             title,
+            startDate: req.body.startDate || undefined,
             code: code.toUpperCase(),
             discountType,
             discountValue,
             minOrderAmount,
             maxDiscount,
             endDate,
-            usageLimit
+            usageLimit,
         });
 
         res.status(201).json(offer);
@@ -150,10 +156,14 @@ const updateOffer = async (req, res) => {
             return res.status(404).json({ message: 'Offer not found' });
         }
 
+        if (!validDates(req.body, offer)) return res.status(400).json({ message: 'Invalid date range' });
+        if (req.body.code) offer.code = req.body.code.trim().toUpperCase();
+        if (req.body.startDate) offer.startDate = req.body.startDate;
         offer.title = req.body.title || offer.title;
         offer.discountType = req.body.discountType || offer.discountType;
         offer.discountValue = req.body.discountValue !== undefined ? req.body.discountValue : offer.discountValue;
-        offer.minOrderAmount = req.body.minOrderAmount !== undefined ? req.body.minOrderAmount : offer.minOrderAmount;
+        offer.minOrderAmount =
+            req.body.minOrderAmount !== undefined ? req.body.minOrderAmount : offer.minOrderAmount;
         offer.maxDiscount = req.body.maxDiscount !== undefined ? req.body.maxDiscount : offer.maxDiscount;
         offer.endDate = req.body.endDate || offer.endDate;
         offer.usageLimit = req.body.usageLimit !== undefined ? req.body.usageLimit : offer.usageLimit;
@@ -191,5 +201,7 @@ module.exports = {
     validateOffer,
     createOffer,
     updateOffer,
-    deleteOffer
+    deleteOffer,
 };
+
+module.exports.quoteOffer = quoteOffer;

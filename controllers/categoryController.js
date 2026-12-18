@@ -6,7 +6,7 @@ const Category = require('../models/Category');
 // @access  Public
 const getCategories = async (req, res) => {
     try {
-        const categories = await Category.find({ isActive: true }).sort({ displayOrder: 1 });
+        const categories = await Category.find(req.manage?{}:{ isActive: true }).sort({ displayOrder: 1 });
         res.json(categories);
     } catch (error) {
         res.status(500).json({ message: 'Server Error' });
@@ -20,7 +20,7 @@ const getCategoryById = async (req, res) => {
     try {
         const category = await Category.findById(req.params.id);
 
-        if (!category) {
+        if (!category || (req.method==="GET"&&!req.manage&&!category.isActive)) {
             return res.status(404).json({ message: 'Category not found' });
         }
 
@@ -46,7 +46,7 @@ const createCategory = async (req, res) => {
             name,
             description,
             imageUrl,
-            displayOrder: displayOrder || 0
+            isActive:req.body.isActive??true,displayOrder: displayOrder || 0
         });
 
         res.status(201).json(category);
@@ -62,7 +62,7 @@ const updateCategory = async (req, res) => {
     try {
         const category = await Category.findById(req.params.id);
 
-        if (!category) {
+        if (!category || (req.method==="GET"&&!req.manage&&!category.isActive)) {
             return res.status(404).json({ message: 'Category not found' });
         }
 
@@ -73,6 +73,7 @@ const updateCategory = async (req, res) => {
         category.isActive = req.body.isActive !== undefined ? req.body.isActive : category.isActive;
 
         const updatedCategory = await category.save();
+        await require('../models/Product').updateMany({categoryId:category.id},{$set:{categoryName:category.name}});
         res.json(updatedCategory);
     } catch (error) {
         res.status(500).json({ message: error.message });
@@ -86,10 +87,11 @@ const deleteCategory = async (req, res) => {
     try {
         const category = await Category.findById(req.params.id);
 
-        if (!category) {
+        if (!category || (req.method==="GET"&&!req.manage&&!category.isActive)) {
             return res.status(404).json({ message: 'Category not found' });
         }
 
+        if(await require('../models/Product').exists({categoryId:category.id}))return res.status(409).json({message:'Move products to another category before deletion'});
         await category.deleteOne();
         res.json({ message: 'Category removed' });
     } catch (error) {

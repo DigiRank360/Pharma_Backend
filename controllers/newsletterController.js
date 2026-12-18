@@ -7,6 +7,7 @@ const subscribeNewsletter = async (req, res) => {
     try {
         const { email } = req.body;
 
+        if(typeof email!=='string'||email.length>254||!/^\S+@\S+\.\S+$/.test(email))return res.status(400).json({message:'Invalid email'});
         if (!email) {
             return res.status(400).json({ message: 'Please provide an email address' });
         }
@@ -28,7 +29,7 @@ const subscribeNewsletter = async (req, res) => {
 
         res.status(201).json({
             success: true,
-            message: 'Thank you for subscribing to our newsletter! Unlock 10% OFF on your first purchase.',
+            message: 'Thank you for subscribing to our newsletter!',
             data: subscriber
         });
 
