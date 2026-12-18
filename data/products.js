@@ -1,0 +1,72 @@
+
+const products = [
+    {
+        name: 'Dell XPS 13 Plus',
+        description: 'A premium ultrabook designed for speed, portability, and all-day productivity with a vibrant 13.4-inch display and powerful Intel performance.',
+        price: 129999,
+        originalPrice: 149999,
+        categoryId: '1',
+        images: [
+            'https://images.unsplash.com/photo-1496181133206-80ce9b88a853?w=800&auto=format&fit=crop&q=60',
+            'https://images.unsplash.com/photo-1517336714731-489689fd1ca8?w=800&auto=format&fit=crop&q=60',
+            'https://images.unsplash.com/photo-1525547719571-a2d4ac8945e2?w=800&auto=format&fit=crop&q=60',
+        ],
+        availableSizes: ['13.4-inch'],
+        availableColors: ['Silver', 'Black'],
+        isTrending: true,
+        rating: 4.8,
+        reviewCount: 120,
+    },
+    {
+        name: 'MacBook Pro 14',
+        description: 'High-performance laptop with a brilliant Liquid Retina XDR display, ideal for creators, developers, and professionals who need power on the go.',
+        price: 199999,
+        originalPrice: 229999,
+        categoryId: '2',
+        images: [
+            'https://images.unsplash.com/photo-1517336714731-489689fd1ca8?w=800&auto=format&fit=crop&q=60',
+            'https://images.unsplash.com/photo-1496181133206-80ce9b88a853?w=1200&auto=format&fit=crop&q=60',
+            'https://images.unsplash.com/photo-1525547719571-a2d4ac8945e2?w=1200&auto=format&fit=crop&q=60',
+        ],
+        availableSizes: ['14-inch'],
+        availableColors: ['Space Gray', 'Silver'],
+        isNewArrival: true,
+        rating: 4.7,
+        reviewCount: 85,
+    },
+    {
+        name: 'ASUS ROG Zephyrus G14',
+        description: 'Power-packed gaming laptop with next-gen graphics, fast refresh rate, and advanced thermal design for elite gaming and multitasking.',
+        price: 149999,
+        originalPrice: 169999,
+        categoryId: '3',
+        images: [
+            'https://images.unsplash.com/photo-1525547719571-a2d4ac8945e2?w=800&auto=format&fit=crop&q=60',
+            'https://images.unsplash.com/photo-1517336714731-489689fd1ca8?w=1200&auto=format&fit=crop&q=60',
+            'https://images.unsplash.com/photo-1496181133206-80ce9b88a853?w=1200&auto=format&fit=crop&q=60',
+        ],
+        availableSizes: ['14-inch'],
+        availableColors: ['Moonlight White', 'Black'],
+        isTrending: true,
+        rating: 4.9,
+        reviewCount: 200,
+    },
+    {
+        name: 'HP Spectre x360',
+        description: 'Convertible 2-in-1 laptop that combines elegant design, touchscreen flexibility, and robust performance for both work and creativity.',
+        price: 109999,
+        originalPrice: 129999,
+        categoryId: '4',
+        images: [
+            'https://images.unsplash.com/photo-1496181133206-80ce9b88a853?w=1200&auto=format&fit=crop&q=60',
+            'https://images.unsplash.com/photo-1525547719571-a2d4ac8945e2?w=1200&auto=format&fit=crop&q=60',
+        ],
+        availableSizes: ['13.5-inch'],
+        availableColors: ['Nocturne Blue', 'Silver'],
+        isNewArrival: true,
+        rating: 4.5,
+        reviewCount: 45,
+    },
+];
+
+module.exports = products;
